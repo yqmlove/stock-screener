@@ -10,9 +10,11 @@ import baostock as bs
 import pandas as pd
 import numpy as np
 import json, time, threading, pickle, logging, atexit, multiprocessing as _mp
+import sys, os
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from pathlib import Path
+from collections import OrderedDict
 
 logging.basicConfig(level=logging.INFO, format='[%(asctime)s] %(levelname)s %(message)s',
                     datefmt='%H:%M:%S')
@@ -39,9 +41,25 @@ CACHE_DIR = Path(__file__).parent / 'cache'
 CACHE_DIR.mkdir(exist_ok=True)
 TODAY = datetime.today().strftime('%Y%m%d')   # 仅用于日志/展示
 
-# ─── 内存缓存（全局，跨任务复用，避免重复 pickle.load）────────────────────────
-_mem: dict[str, pd.DataFrame] = {}
+# ─── 内存缓存（LRU，最多 800 条，防止云端 512MB 内存溢出）──────────────────────
+_MEM_MAX = int(os.environ.get('MEM_MAX', '800'))
+_mem: OrderedDict[str, pd.DataFrame] = OrderedDict()
 _mem_lock = threading.Lock()
+
+def _mem_set(key: str, df: pd.DataFrame):
+    """写入内存缓存，超出上限时淘汰最旧的条目"""
+    with _mem_lock:
+        if key in _mem:
+            _mem.move_to_end(key)
+        _mem[key] = df
+        while len(_mem) > _MEM_MAX:
+            _mem.popitem(last=False)
+
+# ─── 多进程上下文：Linux 用 fork（COW 共享内存，省一半内存），其他用 spawn ───
+_MP_CTX = _mp.get_context('fork' if sys.platform == 'linux' else 'spawn')
+
+# ─── 并行下载 worker 数：云端建议 2，本地可调高 ──────────────────────────────
+_NUM_WORKERS = int(os.environ.get('NUM_WORKERS', '2' if sys.platform == 'linux' else '8'))
 
 # ─── 股票池内存缓存 ─────────────────────────────────────────────────────────
 _pool_cache: dict[str, tuple] = {}
@@ -78,7 +96,7 @@ def _load_cache(code: str, period: str) -> pd.DataFrame | None:
             with open(p, 'rb') as f:
                 df = pickle.load(f)
             if df is not None and len(df) > 0:
-                _mem[key] = df
+                _mem_set(key, df)
             return df
         except Exception:
             p.unlink(missing_ok=True)
@@ -89,7 +107,7 @@ def _save_cache(code: str, period: str, df: pd.DataFrame):
     try:
         with open(_cache_path(code, period), 'wb') as f:
             pickle.dump(df, f, protocol=pickle.HIGHEST_PROTOCOL)
-        _mem[f'{code}_{period}'] = df
+        _mem_set(f'{code}_{period}', df)
     except Exception as e:
         log.warning(f'cache save fail {code}/{period}: {e}')
 
@@ -647,9 +665,9 @@ def run_task(task_id: str, codes: list, names: dict, conditions: list, period: s
 
     if need_download:
         # ── 并行下载：小批次 + 多 worker，进度实时滚动
-        # 每批 20 只 ≈ 18s 完成，10 个 worker 并行 → 总下载时间约 2~3 分钟
-        # 若 baostock 拒绝连接可适当调小 NUM_WORKERS（建议范围 6~12）
-        NUM_WORKERS = 10
+        # NUM_WORKERS 由启动时根据平台自动设置（Linux云端=2，本地=8）
+        # 可通过环境变量 NUM_WORKERS 覆盖
+        NUM_WORKERS = _NUM_WORKERS
         BATCH_SIZE  = 20
         batches     = [need_download[i:i + BATCH_SIZE]
                        for i in range(0, len(need_download), BATCH_SIZE)]
@@ -659,9 +677,8 @@ def run_task(task_id: str, codes: list, names: dict, conditions: list, period: s
                  f'{NUM_WORKERS} workers')
 
         try:
-            ctx = _mp.get_context('spawn')   # 跨平台安全
             with ProcessPoolExecutor(max_workers=NUM_WORKERS,
-                                     mp_context=ctx) as exe:
+                                     mp_context=_MP_CTX) as exe:
                 futures_map = {exe.submit(_download_batch, a): a for a in batch_args}
                 for fut in as_completed(futures_map):
                     if task.get('cancelled'):
@@ -710,7 +727,7 @@ def run_task(task_id: str, codes: list, names: dict, conditions: list, period: s
         if raw is None:
             raw = cache_map.get(code)
             if raw is not None:
-                _mem[f'{code}_daily_raw'] = raw   # 回写 _mem，下次直接命中
+                _mem_set(f'{code}_daily_raw', raw)   # 回写 _mem，下次直接命中
             else:
                 raw = _load_cache(code, 'daily_raw')
         if raw is None or len(raw) < 30:
@@ -730,12 +747,12 @@ def run_task(task_id: str, codes: list, names: dict, conditions: list, period: s
             df = _mem.get(f'{code}_weekly')
             if df is None or len(df) < 30:
                 df = _resample_weekly(raw)
-                _mem[f'{code}_weekly'] = df
+                _mem_set(f'{code}_weekly', df)
         elif period == 'monthly':
             df = _mem.get(f'{code}_monthly')
             if df is None or len(df) < 30:
                 df = _resample_monthly(raw)
-                _mem[f'{code}_monthly'] = df
+                _mem_set(f'{code}_monthly', df)
         else:
             df = raw
 
